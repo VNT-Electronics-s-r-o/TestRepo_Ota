@@ -26,9 +26,12 @@ jobs:
 
     steps:
       - name: Checkout repo
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           fetch-depth: 1
+
+      - name: Install jq
+        run: sudo apt-get update && sudo apt-get install -y jq
 
       # 1) Najdi zdrojový adresář s .bin soubory (release-assets/ nebo root)
       - name: Detect assets directory
@@ -105,6 +108,7 @@ jobs:
 
       # 5) Pokud existuje draft pro tuto verzi, smaž shodné -beta assety (aby šel re-run)
       - name: Clean existing -beta assets in existing draft (if any)
+        id: draft
         shell: bash
         run: |
           set -e
@@ -117,6 +121,11 @@ jobs:
               (.tag_name == ($ver + "-beta"))
             ) | .id
           ' list.json | head -n1)
+          if [ -n "$RID" ] && [ "$RID" != "null" ]; then
+            echo "rid=$RID" >> "$GITHUB_OUTPUT"
+          else
+            echo "rid=" >> "$GITHUB_OUTPUT"
+          fi
           if [ -n "$RID" ] && [ "$RID" != "null" ]; then
             echo "Found existing draft release id=$RID — cleaning *-beta.* assets"
             gh api repos/${GITHUB_REPOSITORY}/releases/$RID > rel.json
@@ -134,12 +143,43 @@ jobs:
 
       # 6) Vytvoř/aktualizuj BETA release jako DRAFT a nahraj *-beta.* artefakty
       - name: Create or Update BETA release (as draft)
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: v${{ steps.detect.outputs.version }}-beta
-          name: Firmware v${{ steps.detect.outputs.version }} BETA
-          draft: true
-          prerelease: false
-          files: |
-            out/*-beta.bin
-            out/*-beta.bin.sha256
+        shell: bash
+        run: |
+          set -e
+          VERSION='${{ steps.detect.outputs.version }}'
+          TAG="v${VERSION}-beta"
+          NAME="Firmware v${VERSION} BETA"
+          RID='${{ steps.draft.outputs.rid }}'
+
+          if [ -z "$RID" ]; then
+            echo "Creating new draft release for $TAG"
+            gh api -X POST repos/${GITHUB_REPOSITORY}/releases \
+              -f tag_name="$TAG" \
+              -f name="$NAME" \
+              -f draft=true \
+              -f prerelease=false \
+              > rel_new.json
+            RID=$(jq -r '.id' rel_new.json)
+          else
+            echo "Updating existing draft release id=$RID"
+            gh api -X PATCH repos/${GITHUB_REPOSITORY}/releases/$RID \
+              -f tag_name="$TAG" \
+              -f name="$NAME" \
+              -f draft=true \
+              -f prerelease=false \
+              > rel_new.json
+          fi
+
+          UPLOAD_URL=$(jq -r '.upload_url' rel_new.json | sed 's/{?name,label}//')
+          [ -n "$UPLOAD_URL" ] || { echo "::error::Missing upload_url from release response"; exit 1; }
+
+          for f in out/*-beta.bin out/*-beta.bin.sha256; do
+            BASENAME=$(basename "$f")
+            echo "Uploading $BASENAME"
+            gh api \
+              -X POST \
+              -H "Content-Type: application/octet-stream" \
+              --input "$f" \
+              "${UPLOAD_URL}?name=${BASENAME}" \
+              >/dev/null
+          done
