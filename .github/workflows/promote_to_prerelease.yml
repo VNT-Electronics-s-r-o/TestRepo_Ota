@@ -1,0 +1,100 @@
+# Tenhle fungoval ale neprejenovaval sha:
+name: Promote BETA to Pre-release (rename to rcN)
+
+on:
+  workflow_dispatch:
+    inputs:
+      rc_suffix:
+        description: 'Suffix pro RC (např. -rc1, -rc2)'
+        required: true
+        default: '-rc1'
+
+jobs:
+  promote:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RC_SUFFIX: ${{ github.event.inputs.rc_suffix }}
+
+    steps:
+      - name: Install jq
+        run: sudo apt-get update && sudo apt-get install -y jq
+
+      # Najdi nejnovější DRAFT betu podle názvu/tagu.
+      - name: Find DRAFT beta release (no git tag yet)
+        id: find
+        run: |
+          set -e
+          gh api repos/${GITHUB_REPOSITORY}/releases?per_page=100 > list.json
+          RID=$(jq -r '
+            [ .[]
+              | select(.draft==true)
+              | select(
+                  (.tag_name | test("-beta$"; "i")) or
+                  (.name     | test("BETA$"; "i"))
+                )
+            ]
+            | sort_by(.created_at)
+            | last
+            | .id
+          ' list.json)
+          if [ -z "$RID" ] || [ "$RID" = "null" ]; then
+            echo "::error::Draft beta release not found. Spusť nejdřív BETA workflow."
+            exit 1
+          fi
+
+          gh api repos/${GITHUB_REPOSITORY}/releases/$RID > rel.json
+
+          TAG=$(jq -r '.tag_name // ""' rel.json)
+          VERSION=$(echo "$TAG" | sed -E 's/-(beta|rc[0-9]+)$//I')
+
+          if [ -z "$VERSION" ]; then
+            NAME=$(jq -r '.name // ""' rel.json)
+            VERSION=$(echo "$NAME" | sed -nE 's/^Firmware[[:space:]]+(v?[0-9A-Za-z._-]+).*/\1/p')
+          fi
+
+          if [ -z "$VERSION" ]; then
+            echo "::error::Cannot parse version from release tag/name."
+            exit 1
+          fi
+
+          echo "rid=$RID" >> $GITHUB_OUTPUT
+          echo "version=$VERSION" >> $GITHUB_OUTPUT
+          echo "Found draft release id=$RID"
+          echo "Detected version from tag/name: $VERSION"
+
+      # Přepni draft na pre-release (zveřejni) a dej mu RC název
+      - name: Publish as PRE-RELEASE
+        run: |
+          # Název např. "Firmware v001 rc1 (pre-release)"
+          VERSION="${{ steps.find.outputs.version }}"
+          TRIMMED_RC=${RC_SUFFIX#-}
+          gh api -X PATCH repos/${GITHUB_REPOSITORY}/releases/${{ steps.find.outputs.rid }} \
+            -f draft=false -f prerelease=true \
+            -f name="Firmware ${VERSION} ${TRIMMED_RC} (pre-release)"
+
+      # Přejmenuj všechny *.bin i *.sha256:
+      # ..._v001(-beta|-rcM)?.ext / ...-v1.2.3(-beta|-rcM)?.ext  →  ..._v001-rcN.ext / ...-v1.2.3-rcN.ext
+      - name: Rename assets to RC suffix
+        run: |
+          set -e
+          # načti čerstvý stav releasu (po publishi)
+          gh api repos/${GITHUB_REPOSITORY}/releases/${{ steps.find.outputs.rid }} > rel2.json
+          jq -c '.assets[] | {id: .id, name: .name}' rel2.json > assets.json
+
+          while read -r A; do
+            AID=$(echo "$A"   | jq -r '.id')
+            NAME=$(echo "$A"  | jq -r '.name')
+
+            # Cíl: nahradit koncovku "(-beta|-rcM)?.ext" za "${RC_SUFFIX}.ext"
+            # pro názvy ve tvaru "..._v001" i "...-v1.2.3".
+            NEW=$(echo "$NAME" | sed -E "s/^(.+([_-]v[0-9A-Za-z._-]+))(-(beta|rc[0-9]+))?(\.[A-Za-z0-9.]+)$/\1${RC_SUFFIX}\5/i")
+            if [ "$NEW" != "$NAME" ]; then
+              echo "Renaming: $NAME -> $NEW"
+              gh api -X PATCH repos/${GITHUB_REPOSITORY}/releases/assets/${AID} -f name="$NEW" >/dev/null
+            else
+              echo "Skipping (no match): $NAME"
+            fi
+          done < assets.json
