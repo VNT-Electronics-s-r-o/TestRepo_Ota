@@ -76,7 +76,7 @@ jobs:
             -f name="Firmware ${VERSION} ${TRIMMED_RC} (pre-release)"
 
       # Přejmenuj všechny *.bin i *.sha256:
-      # ..._v001(-beta|-rcM)?.ext / ...-v1.2.3(-beta|-rcM)?.ext  →  ..._v001-rcN.ext / ...-v1.2.3-rcN.ext
+      # ..._v001-beta.ext / ...-v1.2.3-beta.ext (a při rerunu i -rcM) → ...-rcN.ext
       - name: Rename assets to RC suffix
         run: |
           set -e
@@ -88,9 +88,9 @@ jobs:
             AID=$(echo "$A"   | jq -r '.id')
             NAME=$(echo "$A"  | jq -r '.name')
 
-            # Cíl: nahradit koncovku "(-beta|-rcM)?.ext" za "${RC_SUFFIX}.ext"
+            # Cíl: nahradit koncovku "(-beta|-rcM).ext" za "${RC_SUFFIX}.ext"
             # pro názvy ve tvaru "..._v001" i "...-v1.2.3".
-            NEW=$(echo "$NAME" | sed -E "s/^(.+([_-]v[0-9A-Za-z._-]+))(-(beta|rc[0-9]+))?(\.[A-Za-z0-9.]+)$/\1${RC_SUFFIX}\5/i")
+            NEW=$(echo "$NAME" | sed -E "s/^(.+([_-]v[0-9A-Za-z._-]+))-(beta|rc[0-9]+)(\.[A-Za-z0-9.]+)$/\1${RC_SUFFIX}\4/i")
             if [ "$NEW" != "$NAME" ]; then
               echo "Renaming: $NAME -> $NEW"
               gh api -X PATCH repos/${GITHUB_REPOSITORY}/releases/assets/${AID} -f name="$NEW" >/dev/null
