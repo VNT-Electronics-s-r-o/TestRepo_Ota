@@ -1,15 +1,20 @@
 name: Upload BETA firmware (multi-variant)
 
 on:
-  push:
-    branches: [ main ]             # změň na 'main', pokud používáš main
-    paths:
-      - 'release-assets/**'
   workflow_dispatch:
     inputs:
       version:
-        description: 'SemVer verze (např. 1.2.3) — při ručním spuštění'
+        description: 'Verze buildu (např. 001 nebo 1.2.3)'
         required: true
+      hw:
+        description: 'Cílový HW (bude v názvu souboru)'
+        required: true
+        type: choice
+        options:
+          - hw6
+          - hw8
+          - hw10
+          - hw15
 
 jobs:
   beta:
@@ -25,93 +30,80 @@ jobs:
         with:
           fetch-depth: 1
 
-      # 1) Zjisti verzi z názvů bez -beta (…-vX.Y.Z.bin) nebo z inputu
-      - name: Detect version (from filenames without -beta)
+      # 1) Najdi zdrojový adresář s .bin soubory (release-assets/ nebo root)
+      - name: Detect assets directory
+        id: src
+        shell: bash
+        run: |
+          set -e
+          shopt -s nullglob
+          REL=(release-assets/*.bin)
+          ROOT=(./*.bin)
+
+          if (( ${#REL[@]} > 0 )); then
+            ASSET_DIR="release-assets"
+          elif (( ${#ROOT[@]} > 0 )); then
+            ASSET_DIR="."
+          else
+            echo "::error::No .bin files found (expected release-assets/*.bin or ./*.bin)"
+            exit 1
+          fi
+
+          echo "asset_dir=$ASSET_DIR" >> "$GITHUB_OUTPUT"
+          echo "Using asset directory: $ASSET_DIR"
+
+      # 2) Verze je při ručním spuštění povinný input
+      - name: Detect version (from input)
         id: detect
         shell: bash
         run: |
           set -e
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            VERSION="${{ github.event.inputs.version }}"
-          else
-            test -d release-assets || { echo "::error::Missing release-assets/"; exit 1; }
-            shopt -s nullglob
-            FILES=(release-assets/*.bin)
-            (( ${#FILES[@]} > 0 )) || { echo "::error::No .bin files in release-assets/"; exit 1; }
-            FIRST="$(basename "${FILES[0]}")"
-            if [[ "$FIRST" =~ -v([0-9]+\.[0-9]+\.[0-9]+)\.bin$ ]]; then
-              VERSION="${BASH_REMATCH[1]}"
-            else
-              echo "::error::Cannot parse version from filename: $FIRST"
-              exit 1
-            fi
-            # ověř, že všechny mají stejnou verzi (bez -beta)
-            for f in "${FILES[@]}"; do
-              BN="$(basename "$f")"
-              [[ "$BN" =~ -v${VERSION}\.bin$ ]] || { echo "::error::Mixed versions detected: $BN"; exit 1; }
-            done
-          fi
+          VERSION='${{ github.event.inputs.version }}'
+          [ -n "$VERSION" ] || { echo "::error::Input version is required"; exit 1; }
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "Detected version: $VERSION"
 
-      # 2) Zjisti MODEL prefix (např. EDCDEV) a validuj požadované mutace (bez -beta v názvu)
-      - name: Validate required variants & detect MODEL
-        id: model
+      # 3) Vyber zdrojový firmware soubor (preferuj wifi.bin)
+      - name: Select source firmware file
+        id: src_file
         shell: bash
         run: |
           set -e
-          VERSION='${{ steps.detect.outputs.version }}'
-          test -d release-assets || { echo "::error::Missing release-assets/"; exit 1; }
-          ls -la release-assets
-
-          # vyzvedni MODEL z prvního souboru (vše před '-P..B..-v')
-          FIRST="$(basename "$(ls release-assets/*.bin | head -n1)")"
-          if [[ "$FIRST" =~ ^([A-Z0-9]+)-P(6|8|10|15)B(1|2)-v${VERSION}\.bin$ ]]; then
-            MODEL="${BASH_REMATCH[1]}"
+          ASSET_DIR='${{ steps.src.outputs.asset_dir }}'
+          if [ -f "$ASSET_DIR/wifi.bin" ]; then
+            SRC_FILE="$ASSET_DIR/wifi.bin"
           else
-            echo "::error::Filename format invalid (expected <MODEL>-P..B..-v${VERSION}.bin): $FIRST"
-            exit 1
+            shopt -s nullglob
+            FILES=("$ASSET_DIR"/*.bin)
+            (( ${#FILES[@]} == 1 )) || {
+              echo "::error::wifi.bin not found and there is not exactly one .bin file in $ASSET_DIR/"
+              exit 1
+            }
+            SRC_FILE="${FILES[0]}"
           fi
+          echo "src_file=$SRC_FILE" >> "$GITHUB_OUTPUT"
+          echo "Selected source file: $(basename "$SRC_FILE")"
 
-          # uprav, pokud nevydáváš všechny mutace
-          REQUIRED="P15B1 P10B1 P8B1 P6B1 P15B2 P8B2 P6B2"
-
-          FAIL=0
-          for MUT in $REQUIRED; do
-            FILE="${MODEL}-${MUT}-v${VERSION}.bin"
-            if [ ! -f "release-assets/$FILE" ]; then
-              echo "::error::Missing expected asset: $FILE"
-              FAIL=1
-            fi
-            echo "$FILE" | grep -Eq "^${MODEL}-P(6|8|10|15)B(1|2)-v${VERSION}\.bin$" || { echo "::error::Filename invalid: $FILE"; FAIL=1; }
-          done
-          [ $FAIL -eq 0 ] || exit 1
-
-          echo "model=$MODEL" >> "$GITHUB_OUTPUT"
-          echo "Detected MODEL: $MODEL"
-
-      # 3) Připrav výstupní složku 'out/' s přejmenovanými -beta soubory a jejich SHA-256
+      # 4) Připrav výstupní složku 'out/' s přejmenovaným -beta souborem a SHA-256
       - name: Prepare -beta artifacts (copy & rename)
         shell: bash
         run: |
           set -e
           VERSION='${{ steps.detect.outputs.version }}'
-          MODEL='${{ steps.model.outputs.model }}'
+          HW='${{ github.event.inputs.hw }}'
+          SRC_FILE='${{ steps.src_file.outputs.src_file }}'
           mkdir -p out
-          shopt -s nullglob
-          for f in release-assets/*.bin; do
-            BN="$(basename "$f")"
-            # převeď <MODEL>-P..B..-vX.Y.Z.bin -> <MODEL>-P..B..-vX.Y.Z-beta.bin
-            NEW="${BN%.bin}-beta.bin"
-            cp "release-assets/$BN" "out/$NEW"
-          done
+
+          NEW="wifi_${HW}_v${VERSION}-beta.bin"
+          cp "$SRC_FILE" "out/$NEW"
+
           cd out
           for f in *-beta.bin; do
             sha256sum "$f" | awk '{print $1 "  " FILENAME}' FILENAME="$f" > "$f.sha256"
           done
           ls -la
 
-      # 4) Pokud existuje draft pro tuto verzi, smaž shodné -beta assety (aby šel re-run)
+      # 5) Pokud existuje draft pro tuto verzi, smaž shodné -beta assety (aby šel re-run)
       - name: Clean existing -beta assets in existing draft (if any)
         shell: bash
         run: |
@@ -140,7 +132,7 @@ jobs:
             echo "No existing draft found — a new one will be created."
           fi
 
-      # 5) Vytvoř/aktualizuj BETA release jako DRAFT a nahraj *-beta.* artefakty
+      # 6) Vytvoř/aktualizuj BETA release jako DRAFT a nahraj *-beta.* artefakty
       - name: Create or Update BETA release (as draft)
         uses: softprops/action-gh-release@v2
         with:
